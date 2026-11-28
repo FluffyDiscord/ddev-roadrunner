@@ -96,7 +96,7 @@ teardown() {
   # or silently re-pointed tag passes. Bump alongside web-build/Dockerfile.roadrunner.
   run ddev exec /usr/local/bin/rr --version
   assert_success
-  assert_output --partial "2025.1.15"
+  assert_output --partial "3.2.0"
 }
 
 # bats test_tags=infra
@@ -196,6 +196,168 @@ YAML
   run ddev add-on get "${DIR}"
   assert_failure
   assert_output --partial "8.1"
+}
+
+# bats test_tags=php-gate
+@test "GATES: install is rejected on other project types and on a user-owned nginx override" {
+  set -eu -o pipefail
+
+  run ddev config --project-name="${PROJNAME}" --project-type=laravel --docroot=public --php-version=8.5
+  assert_success
+  run ddev add-on get "${DIR}"
+  assert_failure
+  assert_output --partial "'laravel'"
+
+  run ddev config --project-type=php
+  assert_success
+  mkdir -p .ddev/nginx_full
+  printf 'server {\n    listen 80 default_server;\n}\n' > .ddev/nginx_full/nginx-site.conf
+  run ddev add-on get "${DIR}"
+  assert_failure
+  assert_output --partial "is yours"
+  run grep -c 'fastcgi_pass' .ddev/nginx_full/nginx-site.conf
+  assert_output "0"
+}
+
+# bats test_tags=reinstall
+@test "REINSTALL: a second add-on get replaces the managed nginx override and keeps a backup" {
+  set -eu -o pipefail
+
+  mkdir -p public
+  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5
+  assert_success
+  run ddev start -y
+  assert_success
+  run ddev composer init --no-interaction --name=test/reinstall
+  assert_success
+  run ddev composer require spiral/roadrunner-http nyholm/psr7
+  assert_success
+  cp "${DIR}/tests/testdata/psr7-index.php" public/index.php
+  cat > .rr.yaml <<'YAML'
+version: "3"
+server:
+  command: "php public/index.php"
+http:
+  fcgi:
+    address: tcp://0.0.0.0:9000
+  pool:
+    debug: true
+rpc:
+  listen: tcp://127.0.0.1:6001
+YAML
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  echo '# stale-version-marker' >> .ddev/nginx_full/nginx-site.conf
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  assert_output --partial "Replaced the previous nginx override"
+  run grep -c 'stale-version-marker' .ddev/nginx_full/nginx-site.conf
+  assert_output "0"
+  run grep -c 'stale-version-marker' .ddev/nginx-site.conf.ddev-roadrunner-backup
+  assert_output "1"
+
+  run ddev restart -y
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "RoadRunner OK pid="
+}
+
+# bats test_tags=import-db
+@test "IMPORT-DB: ddev import-db works while RoadRunner workers hold Postgres connections" {
+  set -eu -o pipefail
+
+  mkdir -p public
+  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5 --database=postgres:17
+  assert_success
+  run ddev start -y
+  assert_success
+  run ddev composer init --no-interaction --name=test/import-db
+  assert_success
+  run ddev composer require spiral/roadrunner-http nyholm/psr7
+  assert_success
+  cp "${DIR}/tests/testdata/psr7-db-index.php" public/index.php
+  cat > .rr.yaml <<'YAML'
+version: "3"
+server:
+  command: "php public/index.php"
+http:
+  fcgi:
+    address: tcp://0.0.0.0:9000
+  pool:
+    num_workers: 2
+rpc:
+  listen: tcp://127.0.0.1:6001
+YAML
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  run ddev restart -y
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "imported=0"
+
+  echo 'CREATE TABLE imported (id int);' > dump.sql
+  run ddev import-db --file=dump.sql
+  assert_success
+  run ddev exec supervisorctl status
+  assert_output --regexp 'webextradaemons:roadrunner[[:space:]]+RUNNING'
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "imported=1"
+}
+
+# bats test_tags=xdebug
+@test "XDEBUG: ddev xdebug on/off reaches a persistent RoadRunner worker without a manual reset" {
+  set -eu -o pipefail
+
+  mkdir -p public
+  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5
+  assert_success
+  run ddev start -y
+  assert_success
+  run ddev composer init --no-interaction --name=test/xdebug
+  assert_success
+  run ddev composer require spiral/roadrunner-http nyholm/psr7
+  assert_success
+  cp "${DIR}/tests/testdata/psr7-index.php" public/index.php
+  cat > .rr.yaml <<'YAML'
+version: "3"
+server:
+  command: "php public/index.php"
+http:
+  fcgi:
+    address: tcp://0.0.0.0:9000
+  pool:
+    num_workers: 1
+rpc:
+  listen: tcp://127.0.0.1:6001
+YAML
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  run ddev restart -y
+  assert_success
+
+  first="$(curl -sf https://${PROJNAME}.ddev.site)"
+  second="$(curl -sf https://${PROJNAME}.ddev.site)"
+  assert_equal "${second}" "${first}"
+  assert_regex "${first}" 'xdebug=no$'
+
+  run ddev xdebug on
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "xdebug=yes"
+
+  run ddev xdebug off
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "xdebug=no"
 }
 
 # bats test_tags=config

@@ -1,6 +1,6 @@
 # DDEV RoadRunner Add-on — Implementation Spec (Implementation)
 
-**Source pinned to:** 2026-06-01 · DDEV `v1.25.1` (constraint `>= v1.24.10`) · RoadRunner server `2025.1.15`, refreshed and re-verified 2026-07-21 — **that refresh covered the RoadRunner tag only; every other record below still dates from 2026-06-01** · `fluffydiscord/roadrunner-symfony-bundle`: the records below were produced against `v5.0.0` (PHP 8.5+), but IT-001 installs the bundle unconstrained, so CI has in fact been exercising `v6.1.0` (PHP **8.4**+, Symfony 7.4/8) since 2026-06-22 — see OQ-6.
+**Source pinned to:** 2026-11-28 · DDEV `v1.25.2` (constraint `>= v1.24.10`) · RoadRunner server `3.2.0` · `fluffydiscord/roadrunner-symfony-bundle` v8 (PHP 8.4+). Records not touched by the 2026-11-28 refresh (§3.1–3.3, §3.5) date from 2026-06-01.
 **Document type:** Implementation. Strategy/ADRs live in [Strategic Blueprint](./01-strategic-blueprint.md).
 
 Every claim about an *external* system carries a citation in [§9](#9-references-external-sources). Design decisions are governed by Assumptions ([§4](#4-assumptions)) and Open Questions ([§5](#5-open-questions)).
@@ -40,48 +40,20 @@ Most installed files are `#ddev-generated`, so DDEV removes them on `ddev add-on
 
 ### 3.1 `install.yaml`
 
-`project_files`: the four `.ddev/` files above. `ddev_version_constraint: '>= v1.24.10'`. `pre_install_actions`: the PHP-version gate (hard-fail < 8.1; warn 8.1–8.4 re bundle v5). `post_install_actions`: (1) set the override's `root` to `${DDEV_DOCROOT:-public}` (the **docroot knob** — patches the add-on's own override file, not user source, so ADR-6 holds); (2) read-only guidance — checks for a project `.rr.yaml` (warns if it lacks `fcgi`), bundle install, and registration in `config/bundles.php`. `removal_actions`: one host-side action deleting the markerless `nginx_full/nginx-site.conf` (DDEV won't auto-remove a markerless file). No file copied into the user's source tree.
+`project_files`: the four `.ddev/` files above. `ddev_version_constraint: '>= v1.24.10'`. All actions run on the host (`${DDEV_APPROOT}` paths); DDEV prepends `set -eu -o pipefail`, so every `grep` sits in an `if`.
 
-```yaml
-name: roadrunner
-project_files:
-  - config.roadrunner.yaml
-  - nginx_full/nginx-site.conf
-  - web-build/Dockerfile.roadrunner
-  - commands/web/rr
-ddev_version_constraint: '>= v1.24.10'
-pre_install_actions:
-  - |
-    #ddev-description:Checking PHP version for RoadRunner
-    UNSUPPORTED_PHP_VERSIONS=("5.6" "7.0" "7.1" "7.2" "7.3" "7.4" "8.0")
-    if [[ " ${UNSUPPORTED_PHP_VERSIONS[*]} " == *" ${DDEV_PHP_VERSION} "* ]]; then
-      echo "RoadRunner requires PHP 8.1 or newer (8.5 recommended for fluffydiscord/roadrunner-symfony-bundle v5)."
-      echo "Run 'ddev config --php-version=8.5' and try again."; exit 2
-    fi
-    case "${DDEV_PHP_VERSION}" in 8.1|8.2|8.3|8.4) echo "NOTE: bundle v5 requires PHP 8.5+; you are on ${DDEV_PHP_VERSION}." ;; esac
-post_install_actions:
-  - |
-    #ddev-description:Checking the RoadRunner / Symfony bundle setup
-    RRYAML="${DDEV_APPROOT}/.rr.yaml"; BUNDLES="${DDEV_APPROOT}/config/bundles.php"
-    if [ ! -f "${RRYAML}" ]; then
-      echo "No .rr.yaml yet. Install the bundle (recipe creates one) or copy example.rr.yaml; it MUST use"
-      echo "http.fcgi.address: tcp://0.0.0.0:9000 (this add-on fronts RoadRunner with nginx over FastCGI)."
-    elif ! grep -q 'fcgi' "${RRYAML}"; then
-      echo "Your .rr.yaml does not use http.fcgi — set http.fcgi.address: tcp://0.0.0.0:9000 (see example.rr.yaml)."
-    fi
-    if [ ! -d "${DDEV_APPROOT}/vendor/fluffydiscord/roadrunner-symfony-bundle" ]; then
-      echo "Install + register the bundle (Flex recipe), swap the kernel trait in src/Kernel.php, then 'ddev restart'."
-    elif [ -f "${BUNDLES}" ] && ! grep -q 'FluffyDiscordRoadRunnerBundle' "${BUNDLES}"; then
-      echo "Bundle installed but not registered: add FluffyDiscord\\RoadRunnerBundle\\FluffyDiscordRoadRunnerBundle::class => ['all' => true] to config/bundles.php."
-    fi
-removal_actions:
-  - |
-    #ddev-description:Restoring php-fpm nginx routing
-    OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"   # removal_actions run on the host
-    if [ -f "${OVERRIDE}" ] && grep -q 'ddev-roadrunner-managed' "${OVERRIDE}"; then
-      rm -f "${OVERRIDE}"; echo "Removed the RoadRunner nginx override; DDEV restores php-fpm routing on the next start."
-    fi
-```
+`pre_install_actions`:
+1. PHP gate: fail below 8.1 (the PHP worker libraries' floor); note on 8.1–8.3 that bundle v8 needs 8.4+.
+2. Project-type gate: only `php` and `symfony`. DDEV renders a different `nginx-site.conf` per type, and this add-on ships the php/symfony one; installing it on another type would replace that type's routing.
+3. Making room for the override: DDEV never overwrites a markerless file (prints "NOT overwriting … signature was not found"), so an upgrade's new override would never land. A file carrying our `ddev-roadrunner-managed` sentinel is copied to `.ddev/nginx-site.conf.ddev-roadrunner-backup` (fixed name, so backups don't pile up; outside `nginx_full/`, which DDEV copies into `sites-enabled/`) and removed. A file with neither our sentinel nor DDEV's marker is the user's: exit 2.
+
+`post_install_actions`:
+1. Docroot knob: the override's `root` becomes `/var/www/html/${DDEV_DOCROOT:-public}`.
+2. Install check: exit 2 unless the override exists with the sentinel and `fastcgi_pass 127.0.0.1:9000;`. A skipped copy otherwise keeps answering 200 through php-fpm.
+3. Read-only guidance: resolves the config file from `RR_CONFIG_FILE` in `.ddev/.env.web` (DDEV doesn't inject that file into actions), warns when it's missing or lacks `fcgi`, and checks the bundle install and registration.
+4. Next steps: `ddev restart`, and `git add -f .ddev/nginx_full/nginx-site.conf` (DDEV's generated `.ddev/.gitignore` lists that path until the next start).
+
+`removal_actions`: delete the sentinel-carrying override (DDEV won't remove a markerless file) and print the `git rm --cached` hint. No file is copied into the user's source tree.
 
 ### 3.2 `config.roadrunner.yaml`
 
@@ -90,10 +62,16 @@ removal_actions:
 webserver_type: nginx-fpm
 web_extra_daemons:
   - name: "roadrunner"
-    # RR_CONFIG_FILE (default .rr.yaml) is honored via bash -c; set it in .ddev/.env.web.
     command: "bash -c 'exec /usr/local/bin/rr serve -w /var/www/html -c ${RR_CONFIG_FILE:-.rr.yaml}'"
     directory: /var/www/html
+hooks:
+  pre-import-db:
+    - exec: supervisorctl stop webextradaemons:roadrunner
+  post-import-db:
+    - exec: supervisorctl start webextradaemons:roadrunner
 ```
+
+*Import hooks:* `ddev import-db` runs `DROP DATABASE` without `FORCE`, and Postgres refuses it while workers hold connections (`database "db" is being accessed by other users`; the bundle preconnects by default). Stopping the daemon first is the fix; reproduced and covered by the `import-db` test, which fails without the hooks. A failed import returns before DDEV runs `post-import-db`, leaving RoadRunner stopped until `ddev restart` (README caveat). `ddev snapshot restore` replaces the data directory instead of dropping the database and works without a hook (verified). DDEV merges add-on hooks with the project's (`RecursiveMerge` appends lists).
 
 *Notes:* `webserver_type: nginx-fpm` keeps DDEV's nginx (it also resets a project left on `generic`). **Absolute `/usr/local/bin/rr`** (bare `rr` = the bundle's `vendor/bin/rr`, no `serve`). The command is wrapped in **`bash -c '… exec …'`** so the shell expands `${RR_CONFIG_FILE:-.rr.yaml}` — the **config-path knob** (`-c`), adjustable via `ddev dotenv set .ddev/.env.web --rr-config-file=<file>` (`.env.web` is injected into the web container, so the supervisord-spawned daemon sees it — Phase-3 verified). `exec` keeps rr in the foreground for supervisord. nginx is repointed at RoadRunner by the markerless `nginx_full/nginx-site.conf` override (§3.2a), **not** a runtime hook — so there is no per-start patching and no startup window where traffic could hit php-fpm.
 
@@ -149,15 +127,11 @@ rpc:
 
 ### 3.4 `web-build/Dockerfile.roadrunner`
 
-```dockerfile
-#ddev-generated
-COPY --from=ghcr.io/roadrunner-server/roadrunner:2025.1.15 /usr/bin/rr /usr/local/bin/rr
-RUN chmod +x /usr/local/bin/rr && rr --version
-```
+Copies `rr` from `ghcr.io/roadrunner-server/roadrunner:3.2.0`, runs `rr --version`, then appends `if supervisorctl status webextradaemons:roadrunner >/dev/null 2>&1; then /usr/local/bin/rr reset -w /var/www/html -c "${RR_CONFIG_FILE:-.rr.yaml}" >/dev/null; fi` after the `killall -USR2 php-fpm 2>/dev/null || true` line of `enable_xdebug`, `disable_xdebug`, `enable_xhprof` and `disable_xhprof` (four literal paths), and fails the build when any of them lacks the new line.
 
-*Phase-3 verified:* the static Go binary runs on the Debian web image. Re-verified on `2025.1.15` by CI run `29833458625` (push to master, 2026-07-21, green across the full matrix — every leg builds the image and runs IT-001 live).
+*Why the reset:* DDEV's toggle scripts restart `webextradaemons:*` only under `webserver_type: generic`; under `nginx-fpm` they reload php-fpm alone, so a persistent RoadRunner worker (pool mode, Temporal, Jobs) never saw the toggle. `rr reset` is RoadRunner's own reload and keeps the FastCGI listener, unlike a supervisor stop/start. The reset runs only while the daemon is RUNNING, because `/start.sh` calls `disable_xdebug` before supervisord and `rr` exist; once it runs, a failed reset prints its error. Verified by the `xdebug` test (one persistent worker, same PID across two requests, `xdebug=yes` after `ddev xdebug on`), which fails on the unpatched scripts. Measured on a Temporal app (hitomi-mirror, 5 workers): every Temporal worker gets a new PID on `ddev xdebug on` and again on `off`. What a reset does to an activity running at that moment wasn't measured; Jobs workers weren't measured either.
 
-*Delta `2025.1.14` → `2025.1.15`*, read from the tag comparison rather than the release body: Go toolchain `1.26.3 → 1.26.4` for CVE-2026-42504 (a Go stdlib `mime` decoder DoS — malformed encoded-words burn CPU — so it lands on the header-decoding path RoadRunner actually exercises), plus `roadrunner-server/otel/v5 v5.5.0 → v5.6.0`, which the release notes omit. No first-party Go source changed. The release body's trailing "fiber / fileserver" sentence is boilerplate carried over from `2025.1.14` and does not describe this CVE. Neither this add-on nor `example.rr.yaml` configures an `otel:` block, so that dependency delta is outside our blast radius.
+*3.2.0 (2026-11-27):* RoadRunner v3 keeps `version: "3"`. Its breaking changes (middleware order, AMQP connections, logger `file_logger_options`, MessagePack RPC, tcp plugin) don't touch `example.rr.yaml`. The bundle requires `spiral/roadrunner ^v2025 || ^3`.
 
 ### 3.5 `commands/web/rr`
 
@@ -176,19 +150,20 @@ exec /usr/local/bin/rr "$@"
 
 ### 3.6 Fixtures / README / CI
 
-`example.rr.yaml` (§3.3). `tests/testdata/`: `bundles.php` (registers the bundle), `PingController.php` (`/` → `roadrunner-symfony-ok pid=<pid>`), `routes.yaml`, `psr7-index.php` (infra worker), `public-asset.txt`. README per §README. `.github/workflows/tests.yml` matrix `[stable, HEAD] × [symfony, infra, removal, php-gate, config]`. `.gitattributes` export-ignores `tests/ docs/ .github/ .idea/` (keeps `example.rr.yaml`).
+`example.rr.yaml` (§3.3). `tests/testdata/`: `bundles.php` (registers the bundle), `PingController.php` (`/` → `roadrunner-symfony-ok pid=<pid>`), `routes.yaml`, `psr7-index.php` (infra worker), `public-asset.txt`. README per §README. `.github/workflows/tests.yml` matrix `[stable, HEAD] × [symfony, infra, removal, php-gate, config, reinstall, import-db, xdebug]`. `php-gate` also covers the project-type gate and a user-owned override; `reinstall` proves a second `ddev add-on get` replaces the managed override and leaves a backup. `.gitattributes` export-ignores `tests/ docs/ .github/ .idea/` (keeps `example.rr.yaml`).
 
 ## 4. Assumptions
 
 | # | Assumption | If wrong, then… |
 |---|------------|-----------------|
-| A1 | Target PHP 8.5 (bundle v5); add-on infra works on 8.1+ | Pin a bundle version for the project's PHP |
+| A1 | Bundle v8 needs PHP 8.4+; add-on infra works on 8.1+ (pre_install notes 8.1–8.3, fails below 8.1) | Pin a bundle version for the project's PHP |
 | A2 | Override's `root` defaults to `public` but **post_install sets it to `${DDEV_DOCROOT}`** (the docroot knob), so any docroot works (DDEV's symfony & php configs are byte-identical here) — **VERIFIED** with `--docroot=web` | If `DDEV_DOCROOT` is unavailable to actions, fall back to grepping `.ddev/config.yaml` |
 | A3 | **VERIFIED:** nginx → FastCGI → RoadRunner:9000 serves the app (nginx terminates TLS, serves static) | — |
 | A4 | **VERIFIED:** a markerless `.ddev/nginx_full/nginx-site.conf` is respected by DDEV and held across the rebuild restart + repeated restarts (no runtime patching) | If a DDEV change starts overwriting markerless overrides, fall back to a `post-start` hook |
-| A5 | **VERIFIED on the `2025.1.15` binary** (built with Go 1.26.4; the original 2026-06-01 run used 1.26.3) — the static `rr` binary runs on the Debian web image | The Dockerfile's `rr --version` fails the build immediately; revert to the last green tag |
+| A5 | **VERIFIED on the `3.2.0` binary** (Go 1.27.4) — the static `rr` binary runs on the Debian web image | The Dockerfile's `rr --version` fails the build immediately; revert to the last green tag |
 | A6 | Infra-only; no app/`.rr.yaml` mutation (ADR-3/6); the only nginx change is the markerless override file the add-on owns | — |
-| A7 | **VERIFIED on RR `2025.1.15`** (CI run `29833458625`): protocol-compatible with the bundle; `spiral/roadrunner ^v2025 \|\| ^3` still covers it | Symfony boots but the goridge handshake fails (IT-001 → 502): revert to the last green tag. Re-run IT-001 before any bump that leaves the `2025.1.x` line |
+| A7 | **VERIFIED on RR `3.2.0`** (local bats run, bundle v8): protocol-compatible with the bundle; `spiral/roadrunner ^v2025 \|\| ^3` covers it | Symfony boots but the goridge handshake fails (IT-001 → 502): revert to the last green tag |
+| A10 | **VERIFIED:** DDEV never overwrites a markerless override on a second `ddev add-on get`, so pre_install backs up and removes the managed one first | Without it every later version's nginx file silently never lands |
 | A8 | php-fpm idling under `nginx-fpm` is harmless and required (healthcheck `/phpstatus`, `/xhprof`) — do not disable it | — |
 | A9 | The project's `.rr.yaml` uses `http.fcgi:9000` (recipe default is `http.address` → user switches it, or copies `example.rr.yaml`) | nginx FastCGI → an HTTP-mode RR fails; post_install warns; user sets `http.fcgi` |
 
@@ -198,10 +173,10 @@ exec /usr/local/bin/rr "$@"
 |---|----------|--------|---------|
 | OQ-1 | *(Resolved)* "RR_RELAY / tcp / 0.0.0.0" = the `http.fcgi` listen address, not the goridge relay. Relay stays **pipes** (RR default; fastest). | No | Resolved |
 | OQ-2 | Auto-register the bundle / switch `.rr.yaml` to fcgi for the user, vs. document it (ADR-3/6)? | No | Document |
-| OQ-3 | Pin RR to an explicit tag or track latest? | No | Pin (currently `2025.1.15`) |
+| OQ-3 | Pin RR to an explicit tag or track latest? | No | Pin (currently `3.2.0`) |
 | OQ-4 | *(Resolved)* Non-`public` docroots: post_install sets the override's `root` to `${DDEV_DOCROOT}` (default `public`); `RR_CONFIG_FILE` (default `.rr.yaml`) selects the rr config. Both **VERIFIED**. | No | Resolved |
 | OQ-5 | Stop php-fpm entirely (vs. let it idle)? | No | Let it idle (healthcheck depends on it) |
-| OQ-6 | Move the docs and the `install.yaml` PHP gate from bundle `v5.0.0` (PHP 8.5+) to `v6.1.0` (PHP 8.4+)? | No — but `install.yaml:22` currently warns spuriously on PHP 8.4, where `v6.1.0` installs fine, and `README.md:34` states the wrong floor | Update to v6; alternatively constrain `test.bats:53` to `:^5.0` so CI matches the docs. The repo must not keep claiming v5 while CI installs v6 |
+| OQ-6 | *(Resolved)* Docs and the PHP gate follow bundle v8 (PHP 8.4+). | No | Resolved |
 
 ## 6. Anti-Patterns (DO NOT)
 

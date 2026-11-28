@@ -1,6 +1,9 @@
 #ddev-generated
-# Install the RoadRunner server binary (rr) from the official image.
-# RoadRunner is a static Go binary (CGO_ENABLED=0), so the Alpine-built binary runs on the Debian web image.
-# Pinned for reproducibility — bump the tag to upgrade: https://github.com/roadrunner-server/roadrunner/releases
-COPY --from=ghcr.io/roadrunner-server/roadrunner:2025.1.15 /usr/bin/rr /usr/local/bin/rr
-RUN chmod +x /usr/local/bin/rr && rr --version
+COPY --from=ghcr.io/roadrunner-server/roadrunner:3.2.0 /usr/bin/rr /usr/local/bin/rr
+RUN set -eux; \
+    chmod +x /usr/local/bin/rr; \
+    rr --version; \
+    for script in /usr/local/bin/enable_xdebug /usr/local/bin/disable_xdebug /usr/local/bin/enable_xhprof /usr/local/bin/disable_xhprof; do \
+        sed -i 's#^\( *\)killall -USR2 php-fpm 2>/dev/null || true$#&\n\1if supervisorctl status webextradaemons:roadrunner >/dev/null 2>\&1; then /usr/local/bin/rr reset -w /var/www/html -c "${RR_CONFIG_FILE:-.rr.yaml}" >/dev/null; fi#' "${script}"; \
+        grep -q '/usr/local/bin/rr reset' "${script}"; \
+    done

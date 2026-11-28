@@ -10,72 +10,112 @@ ddev_version_constraint: '>= v1.24.10'
 
 pre_install_actions:
   - |
-    #ddev-description:Checking PHP version for RoadRunner
-    UNSUPPORTED_PHP_VERSIONS=("5.6" "7.0" "7.1" "7.2" "7.3" "7.4" "8.0")
-    if [[ " ${UNSUPPORTED_PHP_VERSIONS[*]} " == *" ${DDEV_PHP_VERSION} "* ]]; then
-      echo "RoadRunner requires PHP 8.1 or newer (8.5 recommended for fluffydiscord/roadrunner-symfony-bundle v5)."
-      echo "Run 'ddev config --php-version=8.5' and try again."
-      exit 2
-    fi
+    #ddev-description:Checking the PHP version
     case "${DDEV_PHP_VERSION}" in
-      8.1|8.2|8.3|8.4)
-        echo "NOTE: fluffydiscord/roadrunner-symfony-bundle v5 requires PHP 8.5+. You are on PHP ${DDEV_PHP_VERSION}."
-        echo "      Run 'ddev config --php-version=8.5', or pin a bundle version compatible with your PHP."
+      5.*|7.*|8.0)
+        echo "RoadRunner's PHP worker needs PHP 8.1 or newer; this project is on ${DDEV_PHP_VERSION}."
+        echo "Run 'ddev config --php-version=8.5' and try again."
+        exit 2
+        ;;
+      8.1|8.2|8.3)
+        echo "NOTE: fluffydiscord/roadrunner-symfony-bundle v8 needs PHP 8.4 or newer; this project is on ${DDEV_PHP_VERSION}."
+        echo "      Run 'ddev config --php-version=8.5', or pin a bundle version that supports your PHP."
         ;;
     esac
+  - |
+    #ddev-description:Checking the project type
+    case "${DDEV_PROJECT_TYPE}" in
+      php|symfony) ;;
+      *)
+        echo "ddev-roadrunner ships an nginx config for project types 'php' and 'symfony'; this project is '${DDEV_PROJECT_TYPE}'."
+        echo "Installing would replace the routing rules DDEV generates for '${DDEV_PROJECT_TYPE}'."
+        exit 2
+        ;;
+    esac
+  - |
+    #ddev-description:Making room for the nginx override
+    OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
+    if [ -f "${OVERRIDE}" ]; then
+      if grep -q 'ddev-roadrunner-managed' "${OVERRIDE}"; then
+        BACKUP="${DDEV_APPROOT}/.ddev/nginx-site.conf.ddev-roadrunner-backup"
+        cp "${OVERRIDE}" "${BACKUP}"
+        rm -f "${OVERRIDE}"
+        echo "Replaced the previous nginx override; the old one is at ${BACKUP}."
+      elif ! grep -q '#ddev-generated' "${OVERRIDE}"; then
+        echo "${OVERRIDE} is yours: it carries neither DDEV's generated-file marker nor this add-on's."
+        echo "ddev-roadrunner has to own that file to route PHP to RoadRunner. Move it aside and install again."
+        exit 2
+      fi
+    fi
 
 post_install_actions:
   - |
     #ddev-description:Pointing the nginx override at the project docroot
-    # The shipped override ships with `root /var/www/html/public`. Set it to the project's
-    # actual docroot (ddev config --docroot, default public) so it works for any docroot.
-    # Runs on the host; the override lives at the host path under DDEV_APPROOT.
-    DOCROOT="${DDEV_DOCROOT:-public}"
     OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
-    if [ -f "${OVERRIDE}" ] && grep -q 'ddev-roadrunner-managed' "${OVERRIDE}"; then
-      sed -i "s|root /var/www/html/public;|root /var/www/html/${DOCROOT};|" "${OVERRIDE}"
-      echo "nginx override root set to /var/www/html/${DOCROOT}."
+    if [ -f "${OVERRIDE}" ]; then
+      sed -i "s|root /var/www/html/public;|root /var/www/html/${DDEV_DOCROOT:-public};|" "${OVERRIDE}"
     fi
   - |
-    #ddev-description:Checking the RoadRunner / Symfony bundle setup
-    BUNDLES="${DDEV_APPROOT}/config/bundles.php"
-    RRYAML="${DDEV_APPROOT}/.rr.yaml"
-    if [ ! -f "${RRYAML}" ]; then
+    #ddev-description:Verifying the nginx override was installed
+    OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
+    HAS_SENTINEL=no
+    HAS_FASTCGI_PASS=no
+    if grep -qs 'ddev-roadrunner-managed' "${OVERRIDE}"; then
+      HAS_SENTINEL=yes
+    fi
+    if grep -qs 'fastcgi_pass 127.0.0.1:9000;' "${OVERRIDE}"; then
+      HAS_FASTCGI_PASS=yes
+    fi
+    if [ "${HAS_SENTINEL}" = no ] || [ "${HAS_FASTCGI_PASS}" = no ]; then
+      echo "${OVERRIDE} was not installed, so nginx would keep serving through php-fpm."
+      echo "Remove that file and run 'ddev add-on get' again."
+      exit 2
+    fi
+  - |
+    #ddev-description:Checking the RoadRunner and Symfony bundle setup
+    CONFIG_FILE=".rr.yaml"
+    ENV_WEB="${DDEV_APPROOT}/.ddev/.env.web"
+    if grep -qs '^RR_CONFIG_FILE=' "${ENV_WEB}"; then
+      CONFIG_FILE="$(sed -n 's/^RR_CONFIG_FILE=//p' "${ENV_WEB}" | tr -d "\"'")"
+    fi
+    RR_CONFIG="${DDEV_APPROOT}/${CONFIG_FILE}"
+    if [ ! -f "${RR_CONFIG}" ]; then
       echo ""
-      echo "NOTE: RoadRunner reads its config from your project's own .rr.yaml (DDEV bind-mounts it live;"
-      echo "      this add-on does NOT copy or manage it). No .rr.yaml found yet. Install the bundle:"
+      echo "NOTE: RoadRunner reads ${CONFIG_FILE} from your project root, and there is none yet. Install the bundle:"
       echo "        ddev composer config extra.symfony.allow-contrib true"
       echo "        ddev composer require fluffydiscord/roadrunner-symfony-bundle"
-      echo "      (or copy this add-on's example.rr.yaml to your project root)."
-      echo "      IMPORTANT: this add-on fronts RoadRunner with nginx over FastCGI, so your .rr.yaml must use"
-      echo "      http.fcgi.address: tcp://0.0.0.0:9000 (NOT http.address). See example.rr.yaml."
-    elif ! grep -q 'fcgi' "${RRYAML}"; then
+      echo "      or copy this add-on's example.rr.yaml to your project root."
+      echo "      nginx talks FastCGI to RoadRunner, so the file needs http.fcgi.address: tcp://0.0.0.0:9000, not http.address."
+    elif ! grep -q 'fcgi' "${RR_CONFIG}"; then
       echo ""
-      echo "NOTE: your .rr.yaml does not use http.fcgi. This add-on fronts RoadRunner with nginx over FastCGI."
-      echo "      Set 'http.fcgi.address: tcp://0.0.0.0:9000' in .rr.yaml (see example.rr.yaml), then 'ddev restart'."
+      echo "NOTE: ${CONFIG_FILE} has no http.fcgi section. nginx talks FastCGI to RoadRunner,"
+      echo "      so set 'http.fcgi.address: tcp://0.0.0.0:9000' (see example.rr.yaml)."
     fi
+    BUNDLES="${DDEV_APPROOT}/config/bundles.php"
     if [ ! -d "${DDEV_APPROOT}/vendor/fluffydiscord/roadrunner-symfony-bundle" ]; then
       echo ""
-      echo "Then register the bundle (the Flex recipe does this), swap the kernel trait in src/Kernel.php"
-      echo "(see README), and run 'ddev restart'."
+      echo "Then register the bundle (the Flex recipe does this) and swap the kernel trait in src/Kernel.php (see README)."
     elif [ -f "${BUNDLES}" ] && ! grep -q 'FluffyDiscordRoadRunnerBundle' "${BUNDLES}"; then
       echo ""
-      echo "NOTE: the bundle is installed but NOT registered in config/bundles.php. Add:"
+      echo "NOTE: the bundle is installed but not registered in config/bundles.php. Add:"
       echo "        FluffyDiscord\\RoadRunnerBundle\\FluffyDiscordRoadRunnerBundle::class => ['all' => true],"
-      echo "      (or re-run the require after 'ddev composer config extra.symfony.allow-contrib true'),"
-      echo "      swap the kernel trait in src/Kernel.php, ensure RR_RPC is in .env, then 'ddev restart'."
+      echo "      then swap the kernel trait in src/Kernel.php and make sure RR_RPC is in .env."
     fi
+  - |
+    #ddev-description:What to do next
+    echo ""
+    echo "Run 'ddev restart' now. Until you do, php-fpm still serves the project."
+    echo ""
+    echo "Commit the nginx override explicitly; DDEV's .ddev/.gitignore lists it until the next start:"
+    echo "    git add -f .ddev/nginx_full/nginx-site.conf"
 
 removal_actions:
-  # The nginx override is intentionally markerless (so DDEV never regenerates it), which means
-  # DDEV does not auto-remove it. Delete it here so removing the add-on restores php-fpm routing
-  # (DDEV regenerates its default nginx-site.conf on the next start). Guarded by our sentinel so
-  # a hand-customized override is left alone.
   - |
     #ddev-description:Restoring php-fpm nginx routing
-    # removal_actions run on the host, so use the host project path (DDEV_APPROOT).
     OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
     if [ -f "${OVERRIDE}" ] && grep -q 'ddev-roadrunner-managed' "${OVERRIDE}"; then
       rm -f "${OVERRIDE}"
       echo "Removed the RoadRunner nginx override; DDEV restores php-fpm routing on the next start."
+      echo "If you committed it, drop it from git too:"
+      echo "    git rm --cached .ddev/nginx_full/nginx-site.conf"
     fi

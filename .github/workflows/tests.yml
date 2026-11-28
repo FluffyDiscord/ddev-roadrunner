@@ -37,6 +37,9 @@ jobs:
           - removal
           - php-gate
           - config
+          - reinstall
+          - import-db
+          - xdebug
       fail-fast: false
 
     runs-on: ubuntu-latest

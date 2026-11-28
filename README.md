@@ -25,22 +25,31 @@ ddev-router ──TLS──► nginx ──fastcgi_pass 127.0.0.1:9000──► 
 ```
 
 - `webserver_type` stays **`nginx-fpm`**: nginx terminates TLS, serves static files, and proxies PHP over FastCGI to RoadRunner — the same role it plays for php-fpm.
-- The add-on installs `.ddev/nginx_full/nginx-site.conf` — a copy of DDEV's own site config with just the app's PHP `fastcgi_pass` pointed at RoadRunner (`127.0.0.1:9000`). It carries no DDEV generated-file marker, so DDEV treats it as a user override and never regenerates it: the routing is stable across restarts with no runtime patching. `ddev add-on remove roadrunner` deletes it and DDEV restores the php-fpm default. Its `root` is set to your project's docroot at install time (see [Configuration](#configuration)).
+- The add-on installs `.ddev/nginx_full/nginx-site.conf` — a copy of DDEV's own site config with just the app's PHP `fastcgi_pass` pointed at RoadRunner (`127.0.0.1:9000`). It carries no DDEV generated-file marker, so DDEV treats it as a user override and never regenerates it: the routing is stable across restarts with no runtime patching. Don't add the marker to it, or DDEV puts php-fpm back on the next start. `ddev add-on remove roadrunner` deletes it and DDEV restores the php-fpm default; if you committed it, also run `git rm --cached .ddev/nginx_full/nginx-site.conf`. Its `root` is set to your project's docroot at install time (see [Configuration](#configuration)).
+- `ddev import-db` stops RoadRunner while it runs and starts it again afterwards. Postgres refuses to drop a database that the workers still hold connections to.
+  > A failed import leaves RoadRunner stopped, so the site answers 502. Run `ddev restart`.
 - php-fpm stays running but **idle** — DDEV's container healthcheck (`/phpstatus`) and the `/xhprof` UI keep using it; your app traffic goes to RoadRunner.
 
 ## Requirements
 
 - DDEV `v1.24.10`+
-- PHP **8.5** (`fluffydiscord/roadrunner-symfony-bundle` v5 requires it): `ddev config --php-version=8.5`
-- A Symfony project (docroot `public`)
+- PHP **8.4+** (`fluffydiscord/roadrunner-symfony-bundle` v8 requires it): `ddev config --php-version=8.5`
+- Project type `symfony` or `php`. The add-on refuses other types, because it would replace their nginx routing rules.
+
+The add-on installs the RoadRunner **3.2.0** server binary.
 
 ## Installation
 
 ```bash
 ddev add-on get fluffydiscord/ddev-roadrunner
+git add -f .ddev/nginx_full/nginx-site.conf
 ```
 
-Then complete **App setup** below and `ddev restart`. Commit the `.ddev` directory — and, after setup, your project's `.rr.yaml` — to version control.
+Then complete **App setup** below and `ddev restart`. Commit the `.ddev` directory, and after setup your project's `.rr.yaml`.
+
+The `-f` matters: DDEV's generated `.ddev/.gitignore` lists `nginx_full/nginx-site.conf` until the next `ddev start`. A clone without that file silently falls back to php-fpm.
+
+Running `ddev add-on get` again upgrades the add-on. The previous nginx override is replaced, and a copy stays in `.ddev/nginx-site.conf.ddev-roadrunner-backup`. Delete that copy once you've checked it holds no edits of yours; don't commit it. If `.ddev/nginx_full/nginx-site.conf` is your own file, the install stops and asks you to move it aside.
 
 ## App setup (required, one time)
 
@@ -138,7 +147,7 @@ ddev rr reset   # reload workers after editing PHP, in pool mode
 
 ## Xdebug & xhprof
 
-`ddev xdebug on` / `ddev xhprof on` are DDEV built-ins and work here. Under `nginx-fpm` these toggles reload **php-fpm** (not RoadRunner), but with `pool.debug` each request spawns a **fresh worker that reads the updated `php.ini`**, so the change takes effect on the next request. In worker-pool mode, run `ddev rr reset` after toggling. The xhprof UI is at `https://<project>.ddev.site/xhprof`.
+`ddev xdebug on|off` and `ddev xhprof on|off` also reload the RoadRunner workers (`rr reset`), so the change reaches persistent workers too, such as an HTTP worker pool or Temporal workers. The xhprof UI is at `https://<project>.ddev.site/xhprof`.
 
 > [!NOTE]
 > On macOS with Mutagen, file-sync latency can briefly delay the "edit → next request" reload. Give it a moment, or `ddev rr reset`.
