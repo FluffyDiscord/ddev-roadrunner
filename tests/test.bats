@@ -39,6 +39,63 @@ teardown() {
   fi
 }
 
+# Starts a project whose raw PSR-7 worker (tests/testdata/<worker>) only RoadRunner can serve.
+# Usage: setup_psr7_project <worker> <http.pool setting> [extra ddev config flags...]
+setup_psr7_project() {
+  local worker="$1"
+  local pool_setting="$2"
+  shift 2
+
+  mkdir -p public
+  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5 "$@"
+  assert_success
+  run ddev start -y
+  assert_success
+  run ddev composer init --no-interaction --name=test/psr7
+  assert_success
+  run ddev composer require spiral/roadrunner-http nyholm/psr7
+  assert_success
+  cp "${DIR}/tests/testdata/${worker}" public/index.php
+
+  # RoadRunner reads the project's OWN .rr.yaml (the add-on does not ship one). A raw PSR-7
+  # worker needs FastCGI mode (http.fcgi) so DDEV's nginx can front it. Without this file
+  # `rr serve` cannot start and nginx would fall back to php-fpm executing the worker as a
+  # web script, which fatals on the goridge STDIN relay (CLI-only constant).
+  cat > .rr.yaml <<YAML
+version: "3"
+server:
+  command: "php public/index.php"
+http:
+  fcgi:
+    address: tcp://0.0.0.0:9000
+  pool:
+    ${pool_setting}
+rpc:
+  listen: tcp://127.0.0.1:6001
+YAML
+}
+
+# Adds the README's second pool (FastCGI 9001, RPC 6002). Each pool echoes its RR_POOL as "pool=".
+add_second_pool() {
+  run ddev dotenv set .ddev/.env.web --rr-pool=main
+  assert_success
+  cat > .ddev/config.e2e-pool.yaml <<'YAML'
+web_extra_daemons:
+    - name: roadrunner-e2e
+      command: >-
+          bash -c 'RR_POOL=e2e exec /usr/local/bin/rr serve -w /var/www/html
+          -c ${RR_CONFIG_FILE:-.rr.yaml}
+          -o http.fcgi.address=tcp://127.0.0.1:9001
+          -o rpc.listen=tcp://127.0.0.1:6002'
+      directory: /var/www/html
+hooks:
+    pre-import-db:
+        - exec: supervisorctl stop webextradaemons:roadrunner-e2e
+    post-import-db:
+        - exec: supervisorctl start webextradaemons:roadrunner-e2e
+YAML
+}
+
 # bats test_tags=symfony
 @test "PRIMARY: Symfony app served by RoadRunner via the bundle" {
   set -eu -o pipefail
@@ -54,7 +111,7 @@ teardown() {
   assert_success
 
   # Swap the kernel trait (the one app change that must be made by hand in real use).
-  sed -i \
+  sed -i.orig \
     -e 's|use Symfony\\Bundle\\FrameworkBundle\\Kernel\\MicroKernelTrait;|use FluffyDiscord\\RoadRunnerBundle\\Kernel\\RoadRunnerMicroKernelTrait;|' \
     -e 's|use MicroKernelTrait;|use RoadRunnerMicroKernelTrait;|' \
     src/Kernel.php
@@ -85,7 +142,7 @@ teardown() {
   assert_output --partial "HTTP/1.1 200"
 
   # nginx (still nginx-fpm) forwards PHP to RoadRunner's FastCGI listener, not the php-fpm socket.
-  run ddev exec grep -m1 'fastcgi_pass 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
+  run ddev exec --raw grep -m1 -F 'set $roadrunner_fastcgi 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
   assert_success
 
   # The RoadRunner FastCGI backend daemon is running.
@@ -96,44 +153,16 @@ teardown() {
   # or silently re-pointed tag passes. Bump alongside web-build/Dockerfile.roadrunner.
   run ddev exec /usr/local/bin/rr --version
   assert_success
-  assert_output --partial "3.2.0"
+  assert_output --partial "3.5.0"
 }
 
 # bats test_tags=infra
 @test "INFRA: raw PSR-7 worker served by RoadRunner; static assets served" {
   set -eu -o pipefail
 
-  mkdir -p public
-  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5
-  assert_success
-  run ddev start -y
-  assert_success
-
-  run ddev composer init --no-interaction --name=test/infra
-  assert_success
-  run ddev composer require spiral/roadrunner-http nyholm/psr7
-  assert_success
-
-  cp "${DIR}/tests/testdata/psr7-index.php" public/index.php
+  # The project's .rr.yaml is what makes this test prove RoadRunner (not php-fpm) is serving.
+  setup_psr7_project psr7-index.php 'debug: true'
   cp "${DIR}/tests/testdata/public-asset.txt" public/public-asset.txt
-
-  # RoadRunner reads the project's OWN .rr.yaml (the add-on does not ship one). A raw PSR-7
-  # worker needs FastCGI mode (http.fcgi) so DDEV's nginx can front it. Without this file
-  # `rr serve` cannot start and nginx would fall back to php-fpm executing the worker as a
-  # web script — which fatals on the goridge STDIN relay (CLI-only constant). Its presence is
-  # what makes this test prove RoadRunner (not php-fpm) is serving.
-  cat > .rr.yaml <<'YAML'
-version: "3"
-server:
-  command: "php public/index.php"
-http:
-  fcgi:
-    address: tcp://0.0.0.0:9000
-  pool:
-    debug: true
-rpc:
-  listen: tcp://127.0.0.1:6001
-YAML
 
   run ddev add-on get "${DIR}"
   assert_success
@@ -143,7 +172,7 @@ YAML
   assert_success
 
   # nginx must forward PHP to RoadRunner (:9000), not the php-fpm socket.
-  run ddev exec grep -m1 'fastcgi_pass 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
+  run ddev exec --raw grep -m1 -F 'set $roadrunner_fastcgi 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
   assert_success
 
   # A raw PSR-7 worker can ONLY be served by RoadRunner — php-fpm would fatal on the STDIN
@@ -223,28 +252,7 @@ YAML
 @test "REINSTALL: a second add-on get replaces the managed nginx override and keeps a backup" {
   set -eu -o pipefail
 
-  mkdir -p public
-  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5
-  assert_success
-  run ddev start -y
-  assert_success
-  run ddev composer init --no-interaction --name=test/reinstall
-  assert_success
-  run ddev composer require spiral/roadrunner-http nyholm/psr7
-  assert_success
-  cp "${DIR}/tests/testdata/psr7-index.php" public/index.php
-  cat > .rr.yaml <<'YAML'
-version: "3"
-server:
-  command: "php public/index.php"
-http:
-  fcgi:
-    address: tcp://0.0.0.0:9000
-  pool:
-    debug: true
-rpc:
-  listen: tcp://127.0.0.1:6001
-YAML
+  setup_psr7_project psr7-index.php 'debug: true'
 
   run ddev add-on get "${DIR}"
   assert_success
@@ -265,32 +273,101 @@ YAML
   assert_output --partial "RoadRunner OK pid="
 }
 
+# bats test_tags=upgrade
+@test "UPGRADE: add-on get over a v1.1.0 install replaces its nginx override and keeps routing to 9000" {
+  set -eu -o pipefail
+
+  setup_psr7_project psr7-index.php 'debug: true'
+  run ddev dotenv set .ddev/.env.web --rr-pool=main
+  assert_success
+
+  # Linux hosts only: v1.1.0's post-install runs GNU `sed -i`, which BSD sed (macOS) rejects.
+  run ddev add-on get "${GITHUB_REPO}" --version v1.1.0
+  assert_success
+  run ddev restart -y
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=main"
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  assert_output --partial "Replaced the previous nginx override"
+  run grep -c -F 'fastcgi_pass 127.0.0.1:9000;' .ddev/nginx-site.conf.ddev-roadrunner-backup
+  assert_output "1"
+  run grep -c -F 'fastcgi_pass $roadrunner_fastcgi;' .ddev/nginx_full/nginx-site.conf
+  assert_output "1"
+
+  run ddev restart -y
+  assert_success
+  run ddev exec --raw grep -m1 -F 'set $roadrunner_fastcgi 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
+  assert_success
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=main"
+  run ddev exec /usr/local/bin/rr --version
+  assert_success
+  assert_output --partial "3.5.0"
+}
+
+# bats test_tags=routing
+@test "ROUTING-DEFAULT: without a project snippet every PHP request goes to the pool on 9000" {
+  set -eu -o pipefail
+
+  setup_psr7_project psr7-index.php 'debug: true'
+  add_second_pool
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  run ddev restart -y
+  assert_success
+  run ddev exec supervisorctl status
+  assert_output --regexp 'webextradaemons:roadrunner[[:space:]]+RUNNING'
+  assert_output --regexp 'webextradaemons:roadrunner-e2e[[:space:]]+RUNNING'
+  run ddev exec --raw grep -m1 -F 'set $roadrunner_fastcgi 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
+  assert_success
+
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=main"
+  # A header alone routes nowhere: only a project snippet changes $roadrunner_fastcgi.
+  run curl -sf -H 'X-E2E: 1' https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=main"
+}
+
+# bats test_tags=routing
+@test "ROUTING-SNIPPET: a .ddev/nginx snippet sends requests with a header to the second pool on 9001" {
+  set -eu -o pipefail
+
+  setup_psr7_project psr7-index.php 'debug: true'
+  add_second_pool
+  mkdir -p .ddev/nginx
+  cat > .ddev/nginx/roadrunner-e2e.conf <<'NGINX'
+if ($http_x_e2e = 1) {
+    set $roadrunner_fastcgi 127.0.0.1:9001;
+}
+NGINX
+
+  run ddev add-on get "${DIR}"
+  assert_success
+  run ddev restart -y
+  assert_success
+
+  # The snippet's server-level set runs after the add-on's default, so it wins.
+  run curl -sf -H 'X-E2E: 1' https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=e2e"
+  run curl -sf https://${PROJNAME}.ddev.site
+  assert_success
+  assert_output --partial "pool=main"
+}
+
 # bats test_tags=import-db
 @test "IMPORT-DB: ddev import-db works while RoadRunner workers hold Postgres connections" {
   set -eu -o pipefail
 
-  mkdir -p public
-  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5 --database=postgres:17
-  assert_success
-  run ddev start -y
-  assert_success
-  run ddev composer init --no-interaction --name=test/import-db
-  assert_success
-  run ddev composer require spiral/roadrunner-http nyholm/psr7
-  assert_success
-  cp "${DIR}/tests/testdata/psr7-db-index.php" public/index.php
-  cat > .rr.yaml <<'YAML'
-version: "3"
-server:
-  command: "php public/index.php"
-http:
-  fcgi:
-    address: tcp://0.0.0.0:9000
-  pool:
-    num_workers: 2
-rpc:
-  listen: tcp://127.0.0.1:6001
-YAML
+  setup_psr7_project psr7-db-index.php 'num_workers: 2' --database=postgres:17
 
   run ddev add-on get "${DIR}"
   assert_success
@@ -314,28 +391,7 @@ YAML
 @test "XDEBUG: ddev xdebug on/off reaches a persistent RoadRunner worker without a manual reset" {
   set -eu -o pipefail
 
-  mkdir -p public
-  run ddev config --project-name="${PROJNAME}" --docroot=public --php-version=8.5
-  assert_success
-  run ddev start -y
-  assert_success
-  run ddev composer init --no-interaction --name=test/xdebug
-  assert_success
-  run ddev composer require spiral/roadrunner-http nyholm/psr7
-  assert_success
-  cp "${DIR}/tests/testdata/psr7-index.php" public/index.php
-  cat > .rr.yaml <<'YAML'
-version: "3"
-server:
-  command: "php public/index.php"
-http:
-  fcgi:
-    address: tcp://0.0.0.0:9000
-  pool:
-    num_workers: 1
-rpc:
-  listen: tcp://127.0.0.1:6001
-YAML
+  setup_psr7_project psr7-index.php 'num_workers: 1'
 
   run ddev add-on get "${DIR}"
   assert_success
@@ -404,9 +460,12 @@ YAML
 
   # No .rr.yaml exists, so a 200 proves RoadRunner loaded .rr.fcgi.yaml via RR_CONFIG_FILE.
   assert_file_not_exist .rr.yaml
-  run ddev exec grep -m1 'fastcgi_pass 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
+  run ddev exec --raw grep -m1 -F 'set $roadrunner_fastcgi 127.0.0.1:9000;' /etc/nginx/sites-enabled/nginx-site.conf
   assert_success
   run curl -sf https://${PROJNAME}.ddev.site
   assert_success
   assert_output --partial "RoadRunner OK pid="
+  # `ddev rr` reads the same config file as the daemon.
+  run ddev rr reset
+  assert_success
 }

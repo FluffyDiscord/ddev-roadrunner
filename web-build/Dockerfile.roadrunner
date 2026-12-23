@@ -1,5 +1,5 @@
 #ddev-generated
-COPY --from=ghcr.io/roadrunner-server/roadrunner:3.2.0 /usr/bin/rr /usr/local/bin/rr
+COPY --from=ghcr.io/roadrunner-server/roadrunner:3.5.0 /usr/bin/rr /usr/local/bin/rr
 RUN set -eux; \
     chmod +x /usr/local/bin/rr; \
     rr --version; \

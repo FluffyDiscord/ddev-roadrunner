@@ -53,24 +53,19 @@ post_install_actions:
     #ddev-description:Pointing the nginx override at the project docroot
     OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
     if [ -f "${OVERRIDE}" ]; then
-      sed -i "s|root /var/www/html/public;|root /var/www/html/${DDEV_DOCROOT:-public};|" "${OVERRIDE}"
+      sed -i.ddev-roadrunner-tmp "s|root /var/www/html/public;|root /var/www/html/${DDEV_DOCROOT:-public};|" "${OVERRIDE}"
+      rm -f "${OVERRIDE}.ddev-roadrunner-tmp"
     fi
   - |
     #ddev-description:Verifying the nginx override was installed
     OVERRIDE="${DDEV_APPROOT}/.ddev/nginx_full/nginx-site.conf"
-    HAS_SENTINEL=no
-    HAS_FASTCGI_PASS=no
-    if grep -qs 'ddev-roadrunner-managed' "${OVERRIDE}"; then
-      HAS_SENTINEL=yes
-    fi
-    if grep -qs 'fastcgi_pass 127.0.0.1:9000;' "${OVERRIDE}"; then
-      HAS_FASTCGI_PASS=yes
-    fi
-    if [ "${HAS_SENTINEL}" = no ] || [ "${HAS_FASTCGI_PASS}" = no ]; then
-      echo "${OVERRIDE} was not installed, so nginx would keep serving through php-fpm."
-      echo "Remove that file and run 'ddev add-on get' again."
-      exit 2
-    fi
+    for EXPECTED_LINE in 'ddev-roadrunner-managed' 'set $roadrunner_fastcgi 127.0.0.1:9000;' 'fastcgi_pass $roadrunner_fastcgi;'; do
+      if ! grep -qsF "${EXPECTED_LINE}" "${OVERRIDE}"; then
+        echo "${OVERRIDE} was not installed, so nginx would keep serving through php-fpm."
+        echo "Remove that file and run 'ddev add-on get' again."
+        exit 2
+      fi
+    done
   - |
     #ddev-description:Checking the RoadRunner and Symfony bundle setup
     CONFIG_FILE=".rr.yaml"

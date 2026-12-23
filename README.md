@@ -25,8 +25,8 @@ ddev-router ──TLS──► nginx ──fastcgi_pass 127.0.0.1:9000──► 
 ```
 
 - `webserver_type` stays **`nginx-fpm`**: nginx terminates TLS, serves static files, and proxies PHP over FastCGI to RoadRunner — the same role it plays for php-fpm.
-- The add-on installs `.ddev/nginx_full/nginx-site.conf` — a copy of DDEV's own site config with just the app's PHP `fastcgi_pass` pointed at RoadRunner (`127.0.0.1:9000`). It carries no DDEV generated-file marker, so DDEV treats it as a user override and never regenerates it: the routing is stable across restarts with no runtime patching. Don't add the marker to it, or DDEV puts php-fpm back on the next start. `ddev add-on remove roadrunner` deletes it and DDEV restores the php-fpm default; if you committed it, also run `git rm --cached .ddev/nginx_full/nginx-site.conf`. Its `root` is set to your project's docroot at install time (see [Configuration](#configuration)).
-- `ddev import-db` stops RoadRunner while it runs and starts it again afterwards. Postgres refuses to drop a database that the workers still hold connections to.
+- The add-on installs `.ddev/nginx_full/nginx-site.conf` — a copy of DDEV's own site config with the app's PHP `fastcgi_pass` pointed at RoadRunner through the `$roadrunner_fastcgi` variable (`127.0.0.1:9000` unless you [route to a second pool](#routing-to-a-second-pool)). It carries no DDEV generated-file marker, so DDEV treats it as a user override and never regenerates it: the routing is stable across restarts with no runtime patching. Don't add the marker to it, or DDEV puts php-fpm back on the next start. `ddev add-on remove roadrunner` deletes it and DDEV restores the php-fpm default; if you committed it, also run `git rm --cached .ddev/nginx_full/nginx-site.conf`. Its `root` is set to your project's docroot at install time (see [Configuration](#configuration)).
+- `ddev import-db` stops the add-on's RoadRunner daemon while it runs and starts it again afterwards. Postgres refuses to drop a database that the workers still hold connections to.
   > A failed import leaves RoadRunner stopped, so the site answers 502. Run `ddev restart`.
 - php-fpm stays running but **idle** — DDEV's container healthcheck (`/phpstatus`) and the `/xhprof` UI keep using it; your app traffic goes to RoadRunner.
 
@@ -36,7 +36,7 @@ ddev-router ──TLS──► nginx ──fastcgi_pass 127.0.0.1:9000──► 
 - PHP **8.4+** (`fluffydiscord/roadrunner-symfony-bundle` v8 requires it): `ddev config --php-version=8.5`
 - Project type `symfony` or `php`. The add-on refuses other types, because it would replace their nginx routing rules.
 
-The add-on installs the RoadRunner **3.2.0** server binary.
+The add-on installs the RoadRunner **3.5.0** server binary. To run another version, see [Pinning Another RoadRunner Version](#pinning-another-roadrunner-version).
 
 ## Installation
 
@@ -50,6 +50,8 @@ Then complete **App setup** below and `ddev restart`. Commit the `.ddev` directo
 The `-f` matters: DDEV's generated `.ddev/.gitignore` lists `nginx_full/nginx-site.conf` until the next `ddev start`. A clone without that file silently falls back to php-fpm.
 
 Running `ddev add-on get` again upgrades the add-on. The previous nginx override is replaced, and a copy stays in `.ddev/nginx-site.conf.ddev-roadrunner-backup`. Delete that copy once you've checked it holds no edits of yours; don't commit it. If `.ddev/nginx_full/nginx-site.conf` is your own file, the install stops and asks you to move it aside.
+
+If you edited `.ddev/nginx_full/nginx-site.conf`, move your server-level edits (routing, extra `location` blocks) into a file in `.ddev/nginx/`, which every upgrade keeps. Edits inside the PHP `location` block can't move there: each upgrade replaces them.
 
 ## App setup (required, one time)
 
@@ -82,6 +84,8 @@ http:
   pool:
     debug: true                   # dev: fresh worker per request (edits are picked up immediately)
 ```
+
+Also remove `gzip` from `http.middleware`: DDEV's nginx already compresses responses, and RoadRunner 3.5 skips `gzip` with a warning.
 
 (Or copy the add-on's [`example.rr.yaml`](./example.rr.yaml) to your project root.)
 
@@ -116,6 +120,17 @@ Two values have sensible defaults but are adjustable:
 
 The config-file knob is handy for keeping separate dev/prod RoadRunner configs in one repo (e.g. a debug-pool `.rr.dev.yaml` vs. a worker-pool `.rr.yaml`).
 
+## Pinning Another RoadRunner Version
+
+If your production image runs another RoadRunner version, copy that binary over the add-on's in a Dockerfile of your own:
+
+```dockerfile
+# .ddev/web-build/Dockerfile.roadrunner-version
+COPY --from=ghcr.io/roadrunner-server/roadrunner:2025.1.13 /usr/bin/rr /usr/local/bin/rr
+```
+
+DDEV appends the `Dockerfile.*` files in name order, so this one runs after the add-on's `Dockerfile.roadrunner`. Run `ddev restart`, then check the version with `ddev exec /usr/local/bin/rr --version`.
+
 ## Usage
 
 | Command | Description |
@@ -147,10 +162,48 @@ ddev rr reset   # reload workers after editing PHP, in pool mode
 
 ## Xdebug & xhprof
 
-`ddev xdebug on|off` and `ddev xhprof on|off` also reload the RoadRunner workers (`rr reset`), so the change reaches persistent workers too, such as an HTTP worker pool or Temporal workers. The xhprof UI is at `https://<project>.ddev.site/xhprof`.
+`ddev xdebug on|off` and `ddev xhprof on|off` also reload the workers of the add-on's RoadRunner daemon (`rr reset`), so the change reaches persistent workers too, such as an HTTP worker pool or Temporal workers. The xhprof UI is at `https://<project>.ddev.site/xhprof`.
 
 > [!NOTE]
 > On macOS with Mutagen, file-sync latency can briefly delay the "edit → next request" reload. Give it a moment, or `ddev rr reset`.
+
+## Routing to a Second Pool
+
+If some requests need their own RoadRunner pool (e.g. end-to-end tests against a non-debug app), run a second `rr serve` and send those requests to it. nginx passes PHP requests to `$roadrunner_fastcgi`, which defaults to `127.0.0.1:9000`. A snippet of yours in `.ddev/nginx/` can change it per request:
+
+```nginx
+# .ddev/nginx/roadrunner-e2e.conf
+if ($http_x_e2e = 1) {
+    set $roadrunner_fastcgi 127.0.0.1:9001;
+}
+```
+
+Use an `IP:port` or a `unix:` socket path. nginx can't resolve a host name here and answers 502.
+
+Start the second pool as an extra daemon with its own FastCGI and RPC addresses:
+
+```yaml
+# .ddev/config.e2e.yaml
+web_extra_daemons:
+    - name: roadrunner-e2e
+      command: >-
+          bash -c 'APP_DEBUG=0 exec /usr/local/bin/rr serve -w /var/www/html
+          -c ${RR_CONFIG_FILE:-.rr.yaml}
+          -o http.fcgi.address=tcp://127.0.0.1:9001
+          -o rpc.listen=tcp://127.0.0.1:6002'
+      directory: /var/www/html
+hooks:
+    pre-import-db:
+        - exec: supervisorctl stop webextradaemons:roadrunner-e2e
+    post-import-db:
+        - exec: supervisorctl start webextradaemons:roadrunner-e2e
+```
+
+DDEV adds this daemon and these hooks to the add-on's own, and the hooks free the pool's database connections during `ddev import-db`. Then run `ddev restart`.
+
+- RoadRunner sets `RR_RPC` from `rpc.listen`, so the bundle reaches the right pool.
+- Override every other address your `.rr.yaml` listens on (e.g. `http.address`, `status.address`). If it also runs Jobs, Temporal or KV, give the second pool its own config file with `-c`.
+- `ddev xdebug on|off` reloads only the add-on's pool. For a worker pool (no `pool.debug`), reload the second one too: `ddev rr reset -o rpc.listen=tcp://127.0.0.1:6002`.
 
 ## Trusted proxies
 

@@ -40,6 +40,8 @@ jobs:
           - reinstall
           - import-db
           - xdebug
+          - routing
+          - upgrade
       fail-fast: false
 
     runs-on: ubuntu-latest
